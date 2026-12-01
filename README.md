@@ -60,7 +60,9 @@ Options for analysis & automation (`record`):
     --measure-flicker      mean absolute difference between consecutive captured frames (uncompressed), whole frame
     --measure-region R     same for region X,Y,W,H of recorded frame, can be repeated
     --lossless             png sequence in NAME_frames folder instead of mp4 (no compression noise)
-    --frames-dir DIR       png sequence in given folder
+    --frames-dir DIR       png sequence in given folder; each file appears complete (written as .part, then renamed)
+                           with --max-width/--max-height frames are downscaled on the GPU before readback
+    --frames-jpeg Q        jpeg frames of quality Q (1..100) instead of png, with --frames-dir or --lossless
     --start-on SPEC        prepare everything, start capturing when SPEC fires: event:NAME (see "signal") or file:PATH
     --start-timeout SEC    stop waiting for --start-on after SEC seconds
 

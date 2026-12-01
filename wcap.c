@@ -1883,6 +1883,8 @@ static void CliUsage(void)
 		L"  --fragmented         fragmented mp4, stays playable if process is killed (H264 only)\n"
 		L"  --lossless           no mp4, write lossless png sequence to <output without .mp4>_frames folder\n"
 		L"  --frames-dir DIR     like --lossless but to given folder (frame_000000.png, ...)\n"
+		L"                       frames are downscaled only if --max-width/--max-height are given\n"
+		L"  --frames-jpeg Q      with --frames-dir/--lossless: jpeg frames of quality Q (1..100) instead of png\n"
 		L"  --start-on SPEC      create everything, then wait to begin capture: 'event:NAME' (see 'signal') or\n"
 		L"                       'file:PATH' (starts when file exists). Without prefix: file if it looks like a path\n"
 		L"  --start-timeout SEC  give up waiting for --start-on after SEC seconds (default: wait forever)\n"
@@ -2712,7 +2714,7 @@ static int CliRecord(int ArgCount, LPWSTR* Args)
 	int Duration = 0;
 
 	// parse arguments first, config values get overridden after loading .ini
-	int Fps = -1, Bitrate = -1, MaxWidth = -1, MaxHeight = -1, Audio = -1;
+	int Fps = -1, Bitrate = -1, MaxWidth = -1, MaxHeight = -1, Audio = -1, FramesJpeg = 0;
 	BOOL Fragmented = FALSE, Lossless = FALSE;
 	LPCWSTR FramesDir = NULL;
 	LPCWSTR StartOn = NULL;
@@ -2757,6 +2759,15 @@ static int CliRecord(int ArgCount, LPWSTR* Args)
 		else if (StrCmpW(Arg, L"--bitrate") == 0)    CLI_RECORD_NUMBER(Bitrate);
 		else if (StrCmpW(Arg, L"--max-width") == 0)  CLI_RECORD_NUMBER(MaxWidth);
 		else if (StrCmpW(Arg, L"--max-height") == 0) CLI_RECORD_NUMBER(MaxHeight);
+		else if (StrCmpW(Arg, L"--frames-jpeg") == 0)
+		{
+			CLI_RECORD_NUMBER(FramesJpeg);
+			if (FramesJpeg < 1 || FramesJpeg > 100)
+			{
+				CliPrint(STD_ERROR_HANDLE, L"error: --frames-jpeg quality must be 1..100\n");
+				return 1;
+			}
+		}
 		else if (StrCmpW(Arg, L"--audio") == 0)      Audio = 1;
 		else if (StrCmpW(Arg, L"--no-audio") == 0)   Audio = 0;
 		else if (StrCmpW(Arg, L"--fragmented") == 0) Fragmented = TRUE;
@@ -2849,6 +2860,10 @@ static int CliRecord(int ArgCount, LPWSTR* Args)
 		gCli.FramesOnly = TRUE;
 		gConfig.CaptureAudio = FALSE;
 		gConfig.EnableLimitSize = FALSE;
+		// png frames keep full size unless asked (the .ini's VideoMaxWidth is for mp4 only)
+		gCli.Readback.MaxWidth = MaxWidth > 0 ? (UINT)MaxWidth : 0;
+		gCli.Readback.MaxHeight = MaxHeight > 0 ? (UINT)MaxHeight : 0;
+		gCli.Png.JpegQuality = (UINT)FramesJpeg;
 
 		if (FramesDir)
 		{
