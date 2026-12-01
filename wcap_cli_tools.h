@@ -460,16 +460,35 @@ typedef struct
 	ID3D11Texture2D* Staging;
 	UINT Width;
 	UINT Height;
+	// frames bigger than this are downscaled on the GPU before readback, 0 = no limit (--max-width/--max-height with frames)
+	UINT MaxWidth;
+	UINT MaxHeight;
+	TexResize Resize;
+	BOOL HasResize;
 }
 CliReadback;
 
+// size of frame that fits in MaxWidth x MaxHeight keeping aspect ratio (0 = no limit), never upscaled
+static void CliReadback__FitSize(UINT Width, UINT Height, UINT MaxWidth, UINT MaxHeight, UINT* OutWidth, UINT* OutHeight)
+{
+	double Scale = 1.0;
+	if (MaxWidth && Width > MaxWidth)    Scale = min(Scale, (double)MaxWidth / Width);
+	if (MaxHeight && Height > MaxHeight) Scale = min(Scale, (double)MaxHeight / Height);
+	*OutWidth = max(1, (UINT)(Width * Scale + 0.5));
+	*OutHeight = max(1, (UINT)(Height * Scale + 0.5));
+}
+
 static void CliReadback_Release(CliReadback* R)
 {
+	UINT MaxWidth = R->MaxWidth, MaxHeight = R->MaxHeight;
+	if (R->HasResize)   TexResize_Release(&R->Resize);
 	if (R->Staging)     ID3D11Texture2D_Release(R->Staging);
 	if (R->Multithread) ID3D11Multithread_Release(R->Multithread);
 	if (R->Context)     ID3D11DeviceContext_Release(R->Context);
 	if (R->Device)      ID3D11Device_Release(R->Device);
 	*R = (CliReadback){ 0 };
+	R->MaxWidth = MaxWidth;
+	R->MaxHeight = MaxHeight;
 }
 
 // copies Rect of texture to CPU memory, data stays valid until Unmap
@@ -496,7 +515,27 @@ static BOOL CliReadback_Map(CliReadback* R, ID3D11Texture2D* Texture, RECT Rect,
 		ID3D11Device_Release(Device);
 	}
 
-	if (!R->Staging || R->Width != W || R->Height != H)
+	UINT OutW, OutH;
+	CliReadback__FitSize(W, H, R->MaxWidth, R->MaxHeight, &OutW, &OutH);
+	BOOL Scale = OutW != W || OutH != H;
+
+	if (Scale && (!R->HasResize || R->Resize.InputWidth != W || R->Resize.InputHeight != H || R->Resize.OutputWidth != OutW || R->Resize.OutputHeight != OutH))
+	{
+		if (R->HasResize)
+		{
+			TexResize_Release(&R->Resize);
+			R->HasResize = FALSE;
+		}
+		R->Resize = (TexResize){ 0 };
+		TexResize_Create(&R->Resize, R->Device, W, H, OutW, OutH, false, 0);
+		if (!R->Resize.InputTexture || !R->Resize.OutputTexture)
+		{
+			return FALSE;
+		}
+		R->HasResize = TRUE;
+	}
+
+	if (!R->Staging || R->Width != OutW || R->Height != OutH)
 	{
 		if (R->Staging)
 		{
@@ -506,8 +545,13 @@ static BOOL CliReadback_Map(CliReadback* R, ID3D11Texture2D* Texture, RECT Rect,
 
 		D3D11_TEXTURE2D_DESC Desc;
 		ID3D11Texture2D_GetDesc(Texture, &Desc);
-		Desc.Width = W;
-		Desc.Height = H;
+		Desc.Width = OutW;
+		Desc.Height = OutH;
+		if (Scale)
+		{
+			// resize output is typeless BGRA
+			Desc.Format = DXGI_FORMAT_B8G8R8A8_TYPELESS;
+		}
 		Desc.MipLevels = 1;
 		Desc.ArraySize = 1;
 		Desc.SampleDesc.Count = 1;
@@ -520,15 +564,25 @@ static BOOL CliReadback_Map(CliReadback* R, ID3D11Texture2D* Texture, RECT Rect,
 		{
 			return FALSE;
 		}
-		R->Width = W;
-		R->Height = H;
+		R->Width = OutW;
+		R->Height = OutH;
 	}
 
 	D3D11_BOX Box = { Rect.left, Rect.top, 0, Rect.right, Rect.bottom, 1 };
 	D3D11_MAPPED_SUBRESOURCE Mapped;
 
 	if (R->Multithread) ID3D11Multithread_Enter(R->Multithread);
-	ID3D11DeviceContext_CopySubresourceRegion(R->Context, (ID3D11Resource*)R->Staging, 0, 0, 0, 0, (ID3D11Resource*)Texture, 0, &Box);
+	if (Scale)
+	{
+		ID3D11DeviceContext_CopySubresourceRegion(R->Context, (ID3D11Resource*)R->Resize.InputTexture, 0, 0, 0, 0, (ID3D11Resource*)Texture, 0, &Box);
+		TexResize_Dispatch(&R->Resize, R->Context);
+		ID3D11DeviceContext_ClearState(R->Context);
+		ID3D11DeviceContext_CopyResource(R->Context, (ID3D11Resource*)R->Staging, (ID3D11Resource*)R->Resize.OutputTexture);
+	}
+	else
+	{
+		ID3D11DeviceContext_CopySubresourceRegion(R->Context, (ID3D11Resource*)R->Staging, 0, 0, 0, 0, (ID3D11Resource*)Texture, 0, &Box);
+	}
 	HRESULT hr = ID3D11DeviceContext_Map(R->Context, (ID3D11Resource*)R->Staging, 0, D3D11_MAP_READ, 0, &Mapped);
 	if (R->Multithread) ID3D11Multithread_Leave(R->Multithread);
 
@@ -539,8 +593,8 @@ static BOOL CliReadback_Map(CliReadback* R, ID3D11Texture2D* Texture, RECT Rect,
 
 	*Data = Mapped.pData;
 	*Pitch = Mapped.RowPitch;
-	*Width = W;
-	*Height = H;
+	*Width = OutW;
+	*Height = OutH;
 	return TRUE;
 }
 
@@ -567,7 +621,8 @@ static IWICImagingFactory* CliPng_CreateFactory(void)
 	return Factory;
 }
 
-static BOOL CliPng_Write(IWICImagingFactory* Factory, LPCWSTR Path, UINT Width, UINT Height, const BYTE* Pixels, size_t Pitch)
+// writes BGRA pixels as png, or jpeg when JpegQuality is 1..100
+static BOOL CliPng_WriteAs(IWICImagingFactory* Factory, LPCWSTR Path, UINT Width, UINT Height, const BYTE* Pixels, size_t Pitch, UINT JpegQuality)
 {
 	BOOL Result = FALSE;
 	IWICStream* Stream = NULL;
@@ -599,9 +654,19 @@ static BOOL CliPng_Write(IWICImagingFactory* Factory, LPCWSTR Path, UINT Width, 
 
 	if (FAILED(IWICImagingFactory_CreateStream(Factory, &Stream))) goto done;
 	if (FAILED(IWICStream_InitializeFromFilename(Stream, Path, GENERIC_WRITE))) goto done;
-	if (FAILED(IWICImagingFactory_CreateEncoder(Factory, &GUID_ContainerFormatPng, NULL, &Encoder))) goto done;
+	if (FAILED(IWICImagingFactory_CreateEncoder(Factory, JpegQuality ? &GUID_ContainerFormatJpeg : &GUID_ContainerFormatPng, NULL, &Encoder))) goto done;
 	if (FAILED(IWICBitmapEncoder_Initialize(Encoder, (IStream*)Stream, WICBitmapEncoderNoCache))) goto done;
 	if (FAILED(IWICBitmapEncoder_CreateNewFrame(Encoder, &Frame, &Props))) goto done;
+	if (JpegQuality)
+	{
+		PROPBAG2 Option = { 0 };
+		Option.pstrName = L"ImageQuality";
+		VARIANT Value;
+		VariantInit(&Value);
+		Value.vt = VT_R4;
+		Value.fltVal = (float)min(JpegQuality, 100) / 100.f;
+		IPropertyBag2_Write(Props, 1, &Option, &Value);
+	}
 	if (FAILED(IWICBitmapFrameEncode_Initialize(Frame, Props))) goto done;
 	if (FAILED(IWICBitmapFrameEncode_SetSize(Frame, Width, Height))) goto done;
 	if (FAILED(IWICBitmapFrameEncode_SetPixelFormat(Frame, &Format))) goto done;
@@ -617,6 +682,11 @@ done:
 	if (Stream)  IWICStream_Release(Stream);
 	CliFree(Bgr);
 	return Result;
+}
+
+static BOOL CliPng_Write(IWICImagingFactory* Factory, LPCWSTR Path, UINT Width, UINT Height, const BYTE* Pixels, size_t Pitch)
+{
+	return CliPng_WriteAs(Factory, Path, Width, Height, Pixels, Pitch, 0);
 }
 
 static BOOL CliPng_WriteSync(LPCWSTR Path, UINT Width, UINT Height, const BYTE* Pixels, size_t Pitch)
@@ -659,6 +729,7 @@ typedef struct
 	int MaxPending;
 	BOOL Quit;
 	BOOL Started;
+	UINT JpegQuality;       // 1..100: frames are jpeg instead of png (--frames-jpeg)
 	HANDLE Threads[CLI_PNG_THREADS];
 	UINT64 Written;
 	UINT64 Failed;
@@ -695,7 +766,19 @@ static DWORD WINAPI CliPngQueue__Thread(LPVOID Param)
 		Queue->Active++;
 		ReleaseSRWLockExclusive(&Queue->Lock);
 
-		BOOL Ok = Factory && CliPng_Write(Factory, Job->Path, Job->Width, Job->Height, Job->Pixels, (size_t)Job->Width * 4);
+		// written under a temporary name and renamed when complete, so a reader never sees half a frame
+		WCHAR Part[MAX_PATH + 8];
+		StrFormat(Part, L"%ls.part", Job->Path);
+		Part[_countof(Part) - 1] = 0;
+		BOOL Ok = Factory && CliPng_WriteAs(Factory, Part, Job->Width, Job->Height, Job->Pixels, (size_t)Job->Width * 4, Queue->JpegQuality);
+		if (Ok)
+		{
+			Ok = MoveFileExW(Part, Job->Path, MOVEFILE_REPLACE_EXISTING);
+		}
+		if (!Ok)
+		{
+			DeleteFileW(Part);
+		}
 		UINT64 Size = 0;
 		if (Ok)
 		{
@@ -1362,7 +1445,7 @@ static BOOL CliOnFrame(const ScreenCaptureFrame* Frame)
 			if (S->FramesOnly && !Skip)
 			{
 				WCHAR Path[MAX_PATH];
-				StrFormat(Path, L"%ls\\frame_%06I64u.png", S->FramesDir, S->OutCount);
+				StrFormat(Path, S->Png.JpegQuality ? L"%ls\\frame_%06I64u.jpg" : L"%ls\\frame_%06I64u.png", S->FramesDir, S->OutCount);
 				Path[_countof(Path) - 1] = 0;
 				if (CliPngQueue_Add(&S->Png, Path, Data, Pitch, ReadWidth, ReadHeight))
 				{
