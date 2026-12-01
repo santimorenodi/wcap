@@ -6,6 +6,8 @@ Changelog
  * wcap-cli: `--crop X,Y,W,H` relative to captured window/monitor/region
  * wcap-cli: warnings when captured window is minimized, cloaked or covered
  * wcap-cli: `--lossless` / `--frames-dir` write png sequence instead of mp4
+ * wcap-cli: `--max-width` / `--max-height` downscale `--frames-dir` frames on the GPU, `--frames-jpeg Q` writes jpeg frames,
+   frames appear complete (written as `.part`, then renamed)
  * wcap-cli: `--start-on event:NAME|file:PATH`, `wcap-cli signal NAME`
  * wcap-cli: `--json` for `record` and `list`, `list --filter`
  * wcap-cli: `--timestamps` writes capture time of every frame to `.frames.json`
